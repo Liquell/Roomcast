@@ -74,7 +74,7 @@ enum HostClock {
 }
 
 struct OutputDevice: Identifiable, Hashable {
-    enum Kind: String, Codable { case bluetooth, builtIn, other }
+    enum Kind: String, Codable { case bluetooth, builtIn, wired, other }
     let id: AudioObjectID
     let uid: String
     let name: String
@@ -97,9 +97,12 @@ func outputDevices() -> [OutputDevice] {
             + (readValue(stream, address(kAudioStreamPropertyLatency), UInt32(0)) ?? 0)
         let name = readString(id, kAudioObjectPropertyName) ?? uid
         let isBluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        // A speaker in the headphone jack also reports the built-in transport, but it stands elsewhere in the room.
+        let source = readValue(id, address(kAudioDevicePropertyDataSource, out), UInt32(0)) ?? 0
+        let isJack = uid == "BuiltInHeadphoneOutputDevice" || source == 0x6864_706E /* hdpn */ || source == 0x6573_706B /* espk */
         return OutputDevice(
             id: id, uid: uid, name: name,
-            kind: isBluetooth ? .bluetooth : transport == kAudioDeviceTransportTypeBuiltIn ? .builtIn : .other,
+            kind: isBluetooth ? .bluetooth : transport == kAudioDeviceTransportTypeBuiltIn ? (isJack ? .wired : .builtIn) : .other,
             // "23 57" is the Go + Play Bluetooth code, so this works even if the speaker was renamed.
             isHarman: readString(id, kAudioDevicePropertyModelUID) == "23 57" || name.uppercased().hasPrefix("HK "),
             rate: rate, latency: rate > 0 ? Double(frames) / rate : 0)

@@ -126,6 +126,51 @@ final class Reader {
     func advance() { position += step }
 }
 
+/// Turns stereo into one rear channel: full bass, the centre at half level, and the ambience (what differs
+/// between left and right) in full. The two parts are 90° apart in phase, so left and right come out about equally loud.
+final class RearFilter {
+    // All-pass pairs with a 90° difference across the audible range (Olli Niemitalo's coefficients).
+    private static let midCoefficients: [Float] = [0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737]
+    private static let sideCoefficients: [Float] = [0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278]
+    static let centre: Float = 0.5
+
+    // Per section: squared coefficient, two past inputs, two past outputs
+    private let state = UnsafeMutablePointer<Float>.allocate(capacity: 8 * 5)
+    private var held: Float = 0
+    private var bass: Float = 0
+    private let bassStep: Float
+
+    init(rate: Double) {
+        state.initialize(repeating: 0, count: 40)
+        for k in 0..<4 {
+            state[k * 5] = RearFilter.midCoefficients[k] * RearFilter.midCoefficients[k]
+            state[(k + 4) * 5] = RearFilter.sideCoefficients[k] * RearFilter.sideCoefficients[k]
+        }
+        bassStep = Float(1 - exp(-2 * .pi * 150 / rate))
+    }
+    deinit { state.deallocate() }
+
+    @inline(__always)
+    private func pass(_ input: Float, _ first: Int) -> Float {
+        var x = input
+        for k in first..<first + 4 {
+            let s = state + k * 5
+            let y = s[0] * (x + s[4]) - s[2]
+            s[2] = s[1]; s[1] = x; s[4] = s[3]; s[3] = y
+            x = y
+        }
+        return x
+    }
+
+    @inline(__always)
+    func process(mid: Float, side: Float) -> Float {
+        let m = held
+        held = pass(mid, 0)
+        bass += (m - bass) * bassStep
+        return m * RearFilter.centre + bass * (1 - RearFilter.centre) + pass(side, 4)
+    }
+}
+
 /// Playback to one speaker: its own sample rate, delay, volume and left/right mix.
 /// render runs in real time: no locks and no memory allocation.
 final class SpeakerOutput {
@@ -145,6 +190,7 @@ final class SpeakerOutput {
     // Parameters set on the main thread
     var mix = Mix()
     var gain: Float = 1
+    var rear = false
     var micGain: Float = 0
     var testSlot = -1
     /// The microphone is switched on the fly, so the playback thread only sees an atomic pointer.
@@ -153,6 +199,9 @@ final class SpeakerOutput {
 
     // Playback thread state
     private var current = Mix(a: 0, b: 0, c: 0, d: 0)
+    private let rearFilter: RearFilter
+    private var rearCurrent: Float = 0
+    private var levelCurrent: Float = 0
     private var micCurrent: Float = 0
     private var micEnvelope: Float = 0
 
@@ -172,6 +221,7 @@ final class SpeakerOutput {
         self.timeline = timeline
         self.rate = rate
         music = Reader(timeline: timeline, rate: rate)
+        rearFilter = RearFilter(rate: rate)
     }
 
     func setDelay(_ seconds: Double) { music.setDelay(seconds) }
@@ -199,9 +249,10 @@ final class SpeakerOutput {
         let slot = testSlot
 
         // While measuring, a speaker plays at the same level regardless of its slider.
-        let level: Float = silent ? 0 : (kind == TestSignal.chirp.rawValue ? 1 : gain)
+        let level: Float = silent ? 0 : (kind == TestSignal.chirp.rawValue || kind == TestSignal.noise.rawValue ? 1 : gain)
         let target = Mix(a: mix.a * level, b: mix.b * level, c: mix.c * level, d: mix.d * level)
         let from = current
+        let rearFrom = rearCurrent, rearTarget: Float = rear ? 1 : 0, levelFrom = levelCurrent
         let micFrom = micCurrent, micTarget: Float = silent || voice == nil ? 0 : micGain
         let release = Float(exp(-1 / (0.15 * rate)))
         let scale = 1 / Float(frames)
@@ -219,6 +270,13 @@ final class SpeakerOutput {
                 if let record, recorded < recordSize { record[recorded] = l; recorded += 1 }
                 even = l * (from.a + (target.a - from.a) * t) + r * (from.b + (target.b - from.b) * t)
                 odd = l * (from.c + (target.c - from.c) * t) + r * (from.d + (target.d - from.d) * t)
+                if rearFrom + rearTarget > 0 {
+                    // The mix is mono here, so the even output already is the middle of the rear channel.
+                    let v = rearFilter.process(mid: even, side: (l - r) * 0.5 * (levelFrom + (level - levelFrom) * t))
+                    let part = rearFrom + (rearTarget - rearFrom) * t
+                    even = max(-1, min(1, even + (v - even) * part))
+                    odd = max(-1, min(1, odd + (v - odd) * part))
+                }
                 even *= fade; odd *= fade
                 if let voice {
                     var v = voice.sample().l * voice.fade(t) * (micFrom + (micTarget - micFrom) * t)
@@ -238,6 +296,8 @@ final class SpeakerOutput {
             voice?.advance()
         }
         current = target
+        rearCurrent = rearTarget
+        levelCurrent = level
         micCurrent = micTarget
         peak = top
     }

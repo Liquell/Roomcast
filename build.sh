@@ -4,7 +4,7 @@
 set -euo pipefail
 # The identifiers keep the original name, HK Stereo, so existing settings are preserved.
 cd "$(dirname "$0")"
-VERSION="1.0"
+VERSION="1.1"
 if [ "${1:-}" = "--install" ]; then NAME="Roomcast"; ID="local.hkstereo"; else NAME="Roomcast Test"; ID="local.hkstereo.dev"; fi
 APP="$NAME.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -25,7 +25,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSAudioCaptureUsageDescription</key><string>Roomcast captures system audio to play it on several speakers.</string>
-<key>NSMicrophoneUsageDescription</key><string>Roomcast uses the microphone to play your voice on the speakers and measure the delay between them.</string>
+<key>NSMicrophoneUsageDescription</key><string>Roomcast uses the microphone to play your voice on the speakers and measure their delay and volume.</string>
 </dict></plist>
 PLIST
 plutil -lint -s "$APP/Contents/Info.plist"

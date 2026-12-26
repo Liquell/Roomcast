@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 /// Test signals. Defined in app time, so they go through the same delays as the music.
-enum TestSignal: Int { case none = 0, beep, clicks, chirp }
+enum TestSignal: Int { case none = 0, beep, clicks, chirp, noise }
 
 /// Shared buffer of captured audio, tied to the Mac's clock.
 /// Written by one capture thread, read by each speaker in its own thread.
@@ -76,6 +76,7 @@ final class Timeline {
     func setTest(_ kind: TestSignal, slots: Int = 1) {
         testKind.store(0, ordering: .releasing)
         guard kind != .none else { return }
+        if kind == .noise { Noise.prepare() }
         testSlots = max(1, slots)
         testStart = index(at: HostClock.now) + rate * 0.3
         testKind.store(kind.rawValue, ordering: .releasing)
@@ -99,6 +100,11 @@ final class Timeline {
             let own = t - Double(slot) * Chirp.slot
             guard own >= 0 else { return 0 }
             return Float(Chirp.value(own.truncatingRemainder(dividingBy: Double(testSlots) * Chirp.slot)) * 0.35)
+        case TestSignal.noise.rawValue:
+            guard slot >= 0, t >= 0, t < Noise.total(testSlots) else { return 0 }
+            let own = t - Double(slot) * Noise.slot
+            guard own >= 0 else { return 0 }
+            return Noise.value(own.truncatingRemainder(dividingBy: Double(testSlots) * Noise.slot))
         default:
             return nil
         }

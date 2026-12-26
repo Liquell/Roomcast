@@ -158,8 +158,63 @@ func selfTest(live: Bool) -> Int32 {
     let hush = (0..<x.count).map { _ in Float(0.004 * noise()) }
     expect((try? Analyzer.lags(hush, rate: 48000, starts: times, names: names)) == nil, "noise without a signal is rejected")
 
+    // Volume: 6 dB between speakers over background noise and low rumble, which must not affect the result
+    let slots = (0..<3).map { k in (0..<Noise.cycles).map { 0.35 + Double($0 * 3 + k) * Noise.slot } }
+    func recording(_ loud: [Double], noise amount: Double) -> [Float] {
+        var r = (0..<Int((Noise.total(3) + 1.5) * 48000)).map { i in Float(amount * noise() + 0.02 * sin(2 * .pi * 50 * Double(i) / 48000)) }
+        for k in 0..<2 { for t in slots[k] {
+            let s = Int((t + 0.3) * 48000)
+            for i in 0..<Int(Noise.length * 48000) { r[s + i] += Noise.value(Double(i) / 48000) * Float(loud[k]) }
+        } }
+        return r
+    }
+    func levels(_ r: [Float]) -> [Double]? { try? Analyzer.levels(r, rate: 48000, starts: Array(slots.prefix(2)), quiet: slots[2], lag: 0.3, names: names) }
+    let measured = levels(recording([0.4, 0.2], noise: 0.004)) ?? [1, 1]
+    let decibels = 20 * log10(measured[0] / measured[1])
+    expect(abs(decibels - 6.02) < 0.3, "measuring volume: \(String(format: "%.2f", decibels)) dB instead of 6.02")
+    expect(levels(recording([0.4, 0], noise: 0.004)) == nil, "a silent speaker is rejected")
+    let tone = Timeline(rate: 48000, host: 0)
+    tone.testStart = 0; tone.testSlots = 3
+    let own = (0..<Int(2.7 * 48000)).map { tone.testValue(TestSignal.noise.rawValue, slot: 1, at: Double($0)) ?? 9 }
+    expect(own[..<43200].allSatisfy { $0 == 0 } && own[43200..<74400].contains { $0 > 0.1 } && own[74400...].allSatisfy { $0 == 0 } && level(own) < 0.5,
+           "volume signal plays only in its own turn")
+
+    a.loudness = nil; b.loudness = nil
+    var g = Placement.balance([a, b], listener: me)
+    expect(abs(g["a"]! - 1) < 1e-9 && abs(g["b"]! - 0.5) < 1e-9, "without a measurement volume follows distance")
+    a.loudness = 0.4 * 2; b.loudness = 0.1 * 1   // a is 4 times louder where you sit
+    g = Placement.balance([a, b], listener: me)
+    expect(abs(g["a"]! - 0.25) < 1e-9 && abs(g["b"]! - 1) < 1e-9, "the louder speaker is turned down to the quieter one")
+    a.position = Point(x: -4, y: 0)
+    expect(abs(Placement.balance([a, b], listener: me)["a"]! - 0.5) < 1e-9, "moving a speaker updates its volume")
+    let older = Data(#"{"uid":"a","name":"A","kind":"bluetooth","enabled":true,"position":{"x":1,"y":2},"volume":0.5,"muted":false,"channel":"auto","trimMs":0,"calibration":0.1,"calibratedDistance":1}"#.utf8)
+    expect((try? JSONDecoder().decode(Speaker.self, from: older))?.volume == 0.5, "settings from 1.0 still load")
+
+    // Rear channel
+    a = Speaker(uid: "a", name: "", kind: .bluetooth, position: Point(x: -2, y: 0.1))
+    b = Speaker(uid: "b", name: "", kind: .wired, position: Point(x: 0, y: -2))
+    expect(Placement.rears([a, b], me) == ["b"] && Placement.rears([b], me).isEmpty, "a speaker behind you becomes the rear one")
+    b.channel = .mono
+    expect(Placement.rears([a, b], me).isEmpty, "a channel chosen by hand is kept")
+    func rearLevel(_ f: Double, _ l: Float, _ r: Float) -> Float {
+        let line = Timeline(rate: 48000, host: 0), o = SpeakerOutput(timeline: line, rate: 48000)
+        o.mix = .mono(0.5, 0.5); o.rear = true; o.setDelay(0.03)
+        var y: [Float] = []
+        for n in 0..<90 {
+            input.list[0].mDataByteSize = 512 * 8
+            for i in 0..<512 { let v = Float(sin(2 * .pi * f * Double(n * 512 + i) / 48000)) * 0.5; input.data[i * 2] = v * l; input.data[i * 2 + 1] = v * r }
+            line.write(input.list[0], host: Double(n * 512) / 48000)
+            o.render(output.list, host: Double(n * 512) / 48000)
+            for i in 0..<512 { y.append(output.data[i * 2]) }
+        }
+        return level(y) / 0.5
+    }
+    let rearL = rearLevel(1000, 1, 0), rearR = rearLevel(1000, 0, 1), centre = rearLevel(1000, 1, 1), bass = rearLevel(40, 1, 1), wide = rearLevel(1000, 1, -1)
+    expect(abs(20 * log10(rearL / rearR)) < 1.5 && rearL > 0.5, "rear: left and right within 1.5 dB (\(rearL), \(rearR))")
+    expect(abs(centre - 0.5) < 0.05 && bass > 0.9 && abs(wide - 1) < 0.02, "rear: centre \(centre), bass \(bass), ambience \(wide)")
+
     if live {   // silence on real speakers
-        let devices = outputDevices().filter { $0.isHarman || $0.kind == .builtIn }
+        let devices = outputDevices().filter { $0.isHarman || $0.kind == .builtIn || $0.kind == .wired }
         let e = Engine()
         do {
             try e.start(source: .silence)

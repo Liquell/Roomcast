@@ -11,7 +11,7 @@ extension Color {
 extension Speaker {
     var icon: String {
         switch kind {
-        case .bluetooth: "hifispeaker.fill"
+        case .bluetooth, .wired: "hifispeaker.fill"
         case .builtIn: "laptopcomputer"
         case .other: "speaker.wave.2.fill"
         }
@@ -29,7 +29,8 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     RoomView(model: model)
                     HStack {
-                        Toggle("Balance volume by distance", isOn: $model.balanceDistance)
+                        Toggle("Automatic volume", isOn: $model.autoVolume)
+                            .help("Makes all speakers equally loud where you sit, using their distance and the measured volume")
                         Spacer()
                         Button("Reset layout") { model.resetLayout() }
                     }
@@ -58,9 +59,9 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(model.running ? .gray : .accentColor)
-            Button(model.aligning ? "Aligning…" : "Align automatically") { model.align() }
+            Button(model.aligning ? "Calibrating…" : "Calibrate") { model.align() }
                 .disabled(!model.running || model.aligning)
-                .help("Speakers play a signal in turn while the Mac's microphone measures the difference. Put the Mac where you listen")
+                .help("Speakers play signals in turn while the Mac's microphone measures their delay and volume. Put the Mac where you listen")
             Button(model.clicking ? "Stop clicks" : "Clicks") { model.toggleClicks() }
                 .disabled(!model.running || model.aligning)
                 .help("All speakers click together: if you hear several clicks, adjust the delay")
@@ -92,7 +93,7 @@ struct RoomView: View {
                     .gesture(drag(scale, size) { model.listener = $0 })
                 ForEach(model.shown) { s in
                     SpeakerPin(speaker: s, distance: s.position.distance(to: model.listener), pan: Placement.pan(s, model.listener),
-                               connected: model.connected[s.uid] != nil, selected: model.selected == s.uid, meters: model.meters)
+                               rear: model.rears.contains(s.uid), connected: model.connected[s.uid] != nil, selected: model.selected == s.uid, meters: model.meters)
                         .position(spot(s.position, scale, size))
                         .gesture(drag(scale, size) { p in
                             model.selected = s.uid
@@ -153,6 +154,7 @@ struct SpeakerPin: View {
     let speaker: Speaker
     let distance: Double
     let pan: Double
+    let rear: Bool
     let connected: Bool
     let selected: Bool
     @ObservedObject var meters: Meters
@@ -167,7 +169,7 @@ struct SpeakerPin: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary, lineWidth: selected ? 2 : 0))
                 .background(RoundedRectangle(cornerRadius: 18).fill(tint.opacity(0.35)).padding(-4 - level * 12))
             Text(speaker.name).font(.callout.weight(.medium)).lineLimit(1).frame(maxWidth: 130)
-            Text(String(format: "%.1f m", distance)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            Text(String(format: "%.1f m", distance) + (rear ? " · Rear" : "")).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 .padding(.horizontal, 4).background(Capsule().fill(Color(nsColor: .windowBackgroundColor)))
         }
         .opacity(connected && !speaker.muted ? 1 : 0.55)

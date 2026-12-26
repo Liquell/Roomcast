@@ -14,13 +14,14 @@ enum Room {
 }
 
 enum Channel: String, Codable, CaseIterable, Identifiable {
-    case auto, left, right, mono, stereo
+    case auto, left, right, rear, mono, stereo
     var id: String { rawValue }
     var title: String {
         switch self {
         case .auto: "By position"
         case .left: "Left"
         case .right: "Right"
+        case .rear: "Rear"
         case .mono: "Both (mono)"
         case .stereo: "Stereo"
         }
@@ -39,6 +40,7 @@ struct Speaker: Codable, Identifiable, Equatable {
     var trimMs = 0.0             // manual trim
     var calibration = 0.0        // s, measured with the microphone
     var calibratedDistance = 0.0 // m, distance when measured; later only the change counts
+    var loudness: Double?        // measured with the microphone, scaled to 1 m; nil if not measured
     var id: String { uid }
 }
 
@@ -60,10 +62,24 @@ enum Placement {
         case .left: return -1
         case .right: return 1
         case .mono, .stereo: return 0
-        case .auto:
+        case .auto, .rear:
             let d = s.position.distance(to: listener)
             return d < 0.05 ? 0 : max(-1, min(1, (s.position.x - listener.x) / d * 1.5))
         }
+    }
+
+    /// Rear sound arrives slightly later, so voices and lead instruments still seem to come from the front.
+    static let rearDelay = 0.012
+
+    /// Speakers that play the rear channel: chosen by hand, or more than 30° behind the listener.
+    /// By position it only applies while something else plays in front.
+    static func rears(_ speakers: [Speaker], _ listener: Point) -> Set<String> {
+        func behind(_ s: Speaker) -> Bool {
+            let d = s.position.distance(to: listener)
+            return s.channel == .auto && d > 0.05 && (listener.y - s.position.y) / d > 0.5
+        }
+        let front = speakers.contains { $0.channel != .rear && !behind($0) }
+        return Set(speakers.filter { $0.channel == .rear || (front && behind($0)) }.map(\.uid))
     }
 
     static func mix(_ s: Speaker, _ listener: Point) -> SpeakerOutput.Mix {
@@ -83,17 +99,28 @@ enum Placement {
         return raw.mapValues { min(1.2, $0 - least) }
     }
 
-    /// Actual speaker latency: reported Bluetooth latency is too low, measuring against the Mac speakers is more accurate.
+    /// Actual speaker latency: reported Bluetooth latency is too low, measuring against a wired output is more accurate.
     static func realLatency(_ speakers: [Speaker], reported: [String: Double]) -> [String: Double] {
-        let mac = speakers.first { $0.kind == .builtIn }?.calibration ?? 0
+        let mac = speakers.first { $0.kind == .builtIn || $0.kind == .wired }?.calibration ?? 0
         var result = reported
         for s in speakers where mac > 0 { if let own = reported[s.uid] { result[s.uid] = max(own, own + mac - s.calibration) } }
         return result
     }
 
-    /// Closer speakers are quieter, so all sound equally loud to the listener.
-    static func distanceGain(_ s: Speaker, among all: [Speaker], listener: Point) -> Double {
-        let far = all.map { max(0.3, $0.position.distance(to: listener)) }.max() ?? 1
-        return max(0.3, s.position.distance(to: listener)) / far
+    /// Makes all speakers equally loud to the listener by turning the louder ones down, by 40 dB at most.
+    /// Unmeasured speakers count as average, so without any measurement only distance matters.
+    static func balance(_ speakers: [Speaker], listener: Point) -> [String: Double] {
+        let measured = speakers.compactMap(\.loudness).filter { $0 > 0 }
+        let average = measured.isEmpty ? 1 : exp(measured.map { log($0) }.reduce(0, +) / Double(measured.count))
+        var heard: [String: Double] = [:]
+        for s in speakers {
+            let own = s.loudness.flatMap { $0 > 0 ? $0 : nil } ?? average
+            heard[s.uid] = own / reach(s, listener)
+        }
+        let quietest = heard.values.min() ?? 1
+        return heard.mapValues { max(0.01, quietest / $0) }
     }
+
+    /// Distance for volume; very close speakers are not treated as infinitely loud.
+    static func reach(_ s: Speaker, _ listener: Point) -> Double { max(0.3, s.position.distance(to: listener)) }
 }
