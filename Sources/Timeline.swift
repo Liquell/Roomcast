@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 /// Test signals. Defined in app time, so they go through the same delays as the music.
-enum TestSignal: Int { case none = 0, beep, clicks, chirp, noise }
+enum TestSignal: Int { case none = 0, beep, clicks, chirp, noise, sweep }
 
 /// Shared buffer of captured audio, tied to the Mac's clock.
 /// Written by one capture thread, read by each speaker in its own thread.
@@ -14,6 +14,10 @@ final class Timeline {
 
     let rate: Double
     let ring = UnsafeMutablePointer<Float>.allocate(capacity: Timeline.size * 2)
+    /// Rear pair, only in surround mode.
+    let back: UnsafeMutablePointer<Float>?
+    let surround: SurroundMix?
+    let night: NightMode
     private let anchors = UnsafeMutablePointer<Anchor>.allocate(capacity: 64)
     private let anchorCount = Atomic<Int>(1)
     let written = Atomic<Int>(0)
@@ -24,12 +28,16 @@ final class Timeline {
     var testStart = 0.0
     var testSlots = 1
 
-    init(rate: Double, host: Double = HostClock.now) {
+    init(rate: Double, host: Double = HostClock.now, surround: SurroundMix? = nil) {
         self.rate = rate
+        self.surround = surround
+        night = NightMode(rate: rate)
+        back = surround == nil ? nil : .allocate(capacity: Timeline.size * 2)
+        back?.initialize(repeating: 0, count: Timeline.size * 2)
         ring.initialize(repeating: 0, count: Timeline.size * 2)
         anchors.initialize(repeating: Anchor(index: 0, host: host), count: 64)
     }
-    deinit { ring.deallocate(); anchors.deallocate() }
+    deinit { ring.deallocate(); back?.deallocate(); anchors.deallocate() }
 
     /// Whether at least one buffer has arrived.
     var live: Bool { anchorCount.load(ordering: .acquiring) > 1 }
@@ -57,15 +65,29 @@ final class Timeline {
                 for i in max(end, expected - Timeline.size)..<expected {
                     ring[(i & Timeline.mask) * 2] = 0
                     ring[(i & Timeline.mask) * 2 + 1] = 0
+                    if let back { back[(i & Timeline.mask) * 2] = 0; back[(i & Timeline.mask) * 2 + 1] = 0 }
                 }
             }
             end = max(0, expected)
         }
         started = true
-        for i in 0..<frames {
-            let j = (end + i) & Timeline.mask
-            ring[j * 2] = src[i * ch]
-            ring[j * 2 + 1] = ch > 1 ? src[i * ch + 1] : src[i * ch]
+        if let surround, let back {
+            surround.begin(src, stride: ch, frames: frames)
+            for i in 0..<frames {
+                let j = (end + i) & Timeline.mask
+                var v = surround.fold(src + i * ch, ch, Float(i) / Float(frames))
+                v *= night.next(max(v.x * v.x, v.y * v.y, (v.z * v.z + v.w * v.w) * 0.5))
+                ring[j * 2] = v.x; ring[j * 2 + 1] = v.y
+                back[j * 2] = v.z; back[j * 2 + 1] = v.w
+            }
+        } else {
+            for i in 0..<frames {
+                let j = (end + i) & Timeline.mask
+                let l = src[i * ch], r = ch > 1 ? src[i * ch + 1] : l
+                let g = night.next(max(l * l, r * r))
+                ring[j * 2] = l * g
+                ring[j * 2 + 1] = r * g
+            }
         }
         let n = anchorCount.load(ordering: .relaxed)
         anchors[n & 63] = Anchor(index: Double(end), host: host)
@@ -105,6 +127,9 @@ final class Timeline {
             let own = t - Double(slot) * Noise.slot
             guard own >= 0 else { return 0 }
             return Noise.value(own.truncatingRemainder(dividingBy: Double(testSlots) * Noise.slot))
+        case TestSignal.sweep.rawValue:
+            guard slot >= 0, t >= 0 else { return 0 }
+            return Float(Sweep.value(t - Double(slot) * Sweep.slot) * Sweep.level)
         default:
             return nil
         }

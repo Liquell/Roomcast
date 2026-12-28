@@ -30,7 +30,14 @@ struct ContentView: View {
                     RoomView(model: model)
                     HStack {
                         Toggle("Automatic volume", isOn: $model.autoVolume)
-                            .help("Makes all speakers equally loud where you sit, using their distance and the measured volume")
+                            .help("Makes speakers equally loud where you sit, using their distance and the measured volume. Identical speakers share one level and one slider position until you unlink them on their card")
+                        Toggle("Surround", isOn: Binding(get: { model.surround }, set: { model.setSurround($0) }))
+                            .padding(.leading, 8)
+                            .help("Plays real rear channels from 5.1, 7.1 and Dolby Atmos sources such as Apple Music. Needs the free BlackHole 16ch driver")
+                        Toggle("Keep in sync", isOn: $model.keepSync)
+                            .padding(.leading, 8)
+                            .help("While something plays, the Mac's microphone listens for speakers that drift apart and Roomcast slowly corrects them. Each speaker adds a very quiet noise under the sound for this. Nothing is saved")
+                        if let signal = model.signal { Text("Now: \(signal.title)").foregroundStyle(.secondary) }
                         Spacer()
                         Button("Reset layout") { model.resetLayout() }
                     }
@@ -50,6 +57,7 @@ struct ContentView: View {
             .font(.callout).padding(.horizontal, 16).padding(.vertical, 8)
         }
         .frame(minWidth: 900, minHeight: 600)
+        .sheet(isPresented: $model.roomOpen) { RoomSheet(model: model) }
     }
 
     private var toolbar: some View {
@@ -61,7 +69,13 @@ struct ContentView: View {
             .tint(model.running ? .gray : .accentColor)
             Button(model.aligning ? "Calibrating…" : "Calibrate") { model.align() }
                 .disabled(!model.running || model.aligning)
-                .help("Speakers play signals in turn while the Mac's microphone measures their delay and volume. Put the Mac where you listen")
+                .help("Speakers play signals in turn while the microphone measures their delay and volume. Put the chosen device where you listen")
+            Picker("Calibrate with", selection: $model.phoneCalibration) {
+                Text("Mac mic").tag(false)
+                Text("iPhone mic").tag(true)
+            }
+            .labelsHidden().fixedSize().disabled(model.aligning)
+            .help("Which microphone stands where you listen")
             Button(model.clicking ? "Stop clicks" : "Clicks") { model.toggleClicks() }
                 .disabled(!model.running || model.aligning)
                 .help("All speakers click together: if you hear several clicks, adjust the delay")
@@ -185,6 +199,7 @@ struct SpeakerList: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                SoundCard(model: model)
                 MicCard(model: model, meters: model.meters)
                 ForEach(model.shown) { SpeakerCard(model: model, speaker: $0) }
                 if !model.available.isEmpty {
@@ -202,6 +217,97 @@ struct SpeakerList: View {
             .padding(16)
         }
         .disabled(model.aligning)
+    }
+}
+
+/// Bass, voice and treble sliders.
+struct ToneSliders: View {
+    @Binding var tone: Tone
+
+    var body: some View {
+        row("Bass", $tone.bass, "Below 100 Hz")
+        row("Voice", $tone.voice, "Makes speech clearer. In 5.1 and Atmos films raises only the centre channel")
+        row("Treble", $tone.treble, "Above 7 kHz")
+    }
+
+    private func row(_ title: String, _ value: Binding<Double>, _ help: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            // Rounded here, not with a step, which would draw tick marks.
+            Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0.rounded() }), in: -Tone.limit...Tone.limit).accessibilityLabel(title).frame(width: 162)
+            Text(value.wrappedValue == 0 ? "0 dB" : String(format: "%+.0f dB", value.wrappedValue)).monospacedDigit().frame(width: 50, alignment: .trailing)
+        }
+        .help(help)
+    }
+}
+
+struct SoundCard: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: "slider.horizontal.3").frame(width: 22).foregroundStyle(.secondary)
+                Text("Sound").font(.headline)
+                Spacer()
+                Button("Tune room…") { model.openRoom() }
+                    .disabled(!model.running)
+                    .help("Measures at every seat how the room changes the bass and evens it out")
+            }
+            Picker("Preset", selection: $model.sound.preset) {
+                ForEach(SoundSettings.Preset.allCases) { Text($0.title).tag(SoundSettings.Preset?.some($0)) }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            ToneSliders(tone: $model.sound.tone)
+            HStack {
+                Toggle("Night mode", isOn: $model.sound.night).help("Quiet voices get louder, explosions quieter")
+                if model.shown.contains(where: { $0.room != nil }) {
+                    Toggle("Room correction", isOn: $model.sound.room).padding(.leading, 8).help("Switch off to compare")
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08)))
+    }
+}
+
+struct RoomSheet: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Tune room").font(.title2.weight(.semibold))
+            Text("Put the phone where a listener's head would be, with the microphone pointing up. Every speaker plays a rising tone for 4 seconds. Repeat for each seat, or for a few spots 30 cm apart if you watch alone. Keep the room quiet.")
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Microphone: \(model.roomMicrophone)").foregroundStyle(.secondary)
+            ForEach(Array(model.seats.enumerated()), id: \.offset) { k, seat in
+                HStack {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Seat \(k + 1)")
+                    Spacer()
+                    if let echo = echo(seat) { Text(String(format: "Reverberation %.1f s", echo)).foregroundStyle(.secondary).monospacedDigit() }
+                }
+            }
+            if let error = model.roomError { Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if model.aligning {
+                HStack { ProgressView().controlSize(.small); Text(model.status).foregroundStyle(.secondary) }
+            }
+            HStack {
+                Button("Cancel") { model.roomOpen = false }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(model.seats.isEmpty ? "Measure" : "Measure next seat") { model.measureSeat() }
+                Button("Apply") { model.applyRoom() }.buttonStyle(.borderedProminent).disabled(model.seats.isEmpty)
+            }
+            .disabled(model.aligning)
+        }
+        .padding(20).frame(width: 440)
+    }
+
+    private func echo(_ seat: [String: SeatResponse]) -> Double? {
+        let all = seat.values.compactMap(\.reverb)
+        return all.isEmpty ? nil : all.reduce(0, +) / Double(all.count)
     }
 }
 
@@ -274,6 +380,7 @@ struct MicCard: View {
 struct SpeakerCard: View {
     @ObservedObject var model: Model
     let speaker: Speaker
+    @State private var toneOpen = false
 
     private func bind<T>(_ path: WritableKeyPath<Speaker, T>) -> Binding<T> {
         Binding(get: { speaker[keyPath: path] }, set: { v in model.update(speaker.uid) { $0[keyPath: path] = v } })
@@ -304,6 +411,12 @@ struct SpeakerCard: View {
                 .accessibilityLabel(speaker.muted ? "Unmute" : "Mute")
                 Slider(value: bind(\.volume), in: 0...1).accessibilityLabel("\(speaker.name) volume")
                 Text("\(Int((speaker.volume * 100).rounded()))%").monospacedDigit().frame(width: 42, alignment: .trailing)
+                if let linked = model.linked(speaker) {
+                    Toggle(isOn: Binding(get: { linked }, set: { _ in model.toggleLink(speaker) })) { Image(systemName: "link") }
+                        .toggleStyle(.button).controlSize(.small)
+                        .help(linked ? "Unlink volume from identical speakers" : "Link volume with identical speakers")
+                        .accessibilityLabel("Link volume with identical speakers")
+                }
             }
             HStack {
                 Text("Channel").foregroundStyle(.secondary)
@@ -320,11 +433,31 @@ struct SpeakerCard: View {
                 }
                 .help("Manual trim in milliseconds")
             }
+            DisclosureGroup(isExpanded: $toneOpen) {
+                VStack(spacing: 9) {
+                    ToneSliders(tone: Binding(get: { speaker.tone ?? Tone() }, set: { t in model.update(speaker.uid) { $0.tone = t.flat ? nil : t } }))
+                }
+                .padding(.top, 9)
+            } label: {
+                HStack {
+                    Text("Tone").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(toneText).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle()).onTapGesture { toneOpen.toggle() }
+            }
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(model.selected == speaker.uid ? Color.accentColor : Color.primary.opacity(0.08),
                                                            lineWidth: model.selected == speaker.uid ? 2 : 1))
         .onTapGesture { model.selected = speaker.uid }
+    }
+
+    private var toneText: String {
+        let t = speaker.tone ?? Tone()
+        var parts = [("Bass", t.bass), ("Voice", t.voice), ("Treble", t.treble)].filter { $0.1 != 0 }.map { String(format: "%@ %+.0f", $0.0, $0.1) }
+        if model.sound.room, let n = speaker.room?.count, n > 0 { parts.append("Room") }
+        return parts.isEmpty ? "Flat" : parts.joined(separator: ", ")
     }
 }

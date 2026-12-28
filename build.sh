@@ -4,7 +4,7 @@
 set -euo pipefail
 # The identifiers keep the original name, HK Stereo, so existing settings are preserved.
 cd "$(dirname "$0")"
-VERSION="1.1"
+VERSION="1.4"
 if [ "${1:-}" = "--install" ]; then NAME="Roomcast"; ID="local.hkstereo"; else NAME="Roomcast Test"; ID="local.hkstereo.dev"; fi
 APP="$NAME.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

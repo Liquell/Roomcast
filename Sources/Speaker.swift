@@ -41,6 +41,9 @@ struct Speaker: Codable, Identifiable, Equatable {
     var calibration = 0.0        // s, measured with the microphone
     var calibratedDistance = 0.0 // m, distance when measured; later only the change counts
     var loudness: Double?        // measured with the microphone, scaled to 1 m; nil if not measured
+    var tone: Tone?              // own tone on top of the shared one
+    var room: [RoomBand]?        // filters from the room measurement
+    var model: String?           // identical speakers share one level
     var id: String { uid }
 }
 
@@ -69,7 +72,7 @@ enum Placement {
     }
 
     /// Rear sound arrives slightly later, so voices and lead instruments still seem to come from the front.
-    static let rearDelay = 0.012
+    static let rearDelay = 0.006
 
     /// Speakers that play the rear channel: chosen by hand, or more than 30° behind the listener.
     /// By position it only applies while something else plays in front.
@@ -88,6 +91,12 @@ enum Placement {
         return .mono((1 - p) / 2, (1 + p) / 2)
     }
 
+    /// Share of the rear left and right channels: one speaker right behind plays both, a pair splits them.
+    static func backMix(_ s: Speaker, _ listener: Point) -> (l: Float, r: Float) {
+        let angle = (pan(s, listener) + 1) / 4 * .pi
+        return (Float(cos(angle)), Float(sin(angle)))
+    }
+
     /// Delay of each speaker in seconds; the smallest is 0.
     static func delays(_ speakers: [Speaker], latency: [String: Double], listener: Point) -> [String: Double] {
         var raw: [String: Double] = [:]
@@ -99,6 +108,21 @@ enum Placement {
         return raw.mapValues { min(1.2, $0 - least) }
     }
 
+    /// Folds measured lags into the calibration. With weight 1/n on round n the result is the average of all rounds.
+    static func aligned(_ speakers: [Speaker], lags: [String: Double], weight: Double, listener: Point) -> [Speaker] {
+        let latest = lags.values.max() ?? 0
+        return speakers.map { old in
+            guard let lag = lags[old.uid] else { return old }
+            var s = old
+            let distance = s.position.distance(to: listener)
+            // The current delay with its trims becomes the measured one, plus the difference.
+            s.calibration += s.trimMs / 1000 + (s.calibratedDistance - distance) / soundSpeed + (latest - lag) * weight
+            s.trimMs = 0
+            s.calibratedDistance = distance
+            return s
+        }
+    }
+
     /// Actual speaker latency: reported Bluetooth latency is too low, measuring against a wired output is more accurate.
     static func realLatency(_ speakers: [Speaker], reported: [String: Double]) -> [String: Double] {
         let mac = speakers.first { $0.kind == .builtIn || $0.kind == .wired }?.calibration ?? 0
@@ -107,18 +131,30 @@ enum Placement {
         return result
     }
 
-    /// Makes all speakers equally loud to the listener by turning the louder ones down, by 40 dB at most.
-    /// Unmeasured speakers count as average, so without any measurement only distance matters.
+    /// Makes speakers equally loud to the listener by turning the louder ones down, by 40 dB at most.
+    /// Identical speakers always share one level: between them distance changes the volume naturally, and small
+    /// measured differences come from the room. Unmeasured speakers count as average.
     static func balance(_ speakers: [Speaker], listener: Point) -> [String: Double] {
-        let measured = speakers.compactMap(\.loudness).filter { $0 > 0 }
-        let average = measured.isEmpty ? 1 : exp(measured.map { log($0) }.reduce(0, +) / Double(measured.count))
-        var heard: [String: Double] = [:]
-        for s in speakers {
-            let own = s.loudness.flatMap { $0 > 0 ? $0 : nil } ?? average
-            heard[s.uid] = own / reach(s, listener)
+        func average(_ v: [Double]) -> Double { exp(v.map { log($0) }.reduce(0, +) / Double(v.count)) }
+        let groups = Dictionary(grouping: speakers) { $0.model ?? $0.uid }
+        // One value per group, so a pair does not outweigh a single speaker.
+        let own = groups.mapValues { $0.compactMap(\.loudness).filter { $0 > 0 } }.filter { !$0.value.isEmpty }.mapValues(average)
+        let typical = own.isEmpty ? 1 : average(Array(own.values))
+        let heard = groups.mapValues { average($0.map { 1 / reach($0, listener) }) }
+        let level = Dictionary(uniqueKeysWithValues: heard.map { ($0, $1 * (own[$0] ?? typical)) })
+        let quietest = level.values.min() ?? 1
+        return Dictionary(uniqueKeysWithValues: speakers.map { ($0.uid, max(0.01, quietest / level[$0.model ?? $0.uid]!)) })
+    }
+
+    /// Gives identical speakers the same slider position, the lowest one, so nothing gets louder.
+    /// Models in `separate` were unlinked by hand and keep their own positions.
+    static func matchVolumes(_ speakers: [Speaker], separate: Set<String> = []) -> [Speaker] {
+        var list = speakers
+        for group in Dictionary(grouping: speakers.filter { $0.enabled && $0.model != nil && !separate.contains($0.model!) }, by: \.model).values where group.count > 1 {
+            let volume = group.map(\.volume).min()!
+            for s in group { list[list.firstIndex { $0.uid == s.uid }!].volume = volume }
         }
-        let quietest = heard.values.min() ?? 1
-        return heard.mapValues { max(0.01, quietest / $0) }
+        return list
     }
 
     /// Distance for volume; very close speakers are not treated as infinitely loud.

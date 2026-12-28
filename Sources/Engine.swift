@@ -3,13 +3,14 @@ import Foundation
 
 /// Captures system audio and distributes it to any number of speakers.
 final class Engine {
-    enum Source { case silence, system, process(AudioObjectID) }
+    enum Source { case silence, system, surround(AudioObjectID), process(AudioObjectID) }
     /// Margin that lets captured audio reach the fastest speaker in time.
     static let headroom = 0.07
 
     final class Running {
         let device: OutputDevice
         let output: SpeakerOutput
+        let started = HostClock.now
         var proc: AudioDeviceIOProcID?
         // Margin the microphone needs: recent measurements and the chosen delay
         var needs: [Double] = []
@@ -21,6 +22,7 @@ final class Engine {
     private(set) var outputs: [String: Running] = [:]
     private var tapID = unknownObject
     private var captureID = unknownObject
+    private var loopID = unknownObject
     private var captureProc: AudioDeviceIOProcID?
     private(set) var micTimeline: Timeline?
     private(set) var micDevice: InputDevice?
@@ -38,6 +40,8 @@ final class Engine {
                 timeline = Timeline(rate: 48000)
             case .process(let id):
                 try capture(CATapDescription(stereoMixdownOfProcesses: [id]))
+            case .surround(let id):
+                try listen(id)
             case .system:
                 // Without excluding ourselves, our own output would loop back.
                 guard let me = processObject(getpid()) else {
@@ -46,6 +50,20 @@ final class Engine {
                 try capture(CATapDescription(stereoGlobalTapButExcludeProcesses: [me]))
             }
         } catch { stop(); throw error }
+    }
+
+    /// Surround needs no process tap: apps play into the virtual device, and its input has every channel.
+    private func listen(_ id: AudioObjectID) throws {
+        let labels = SurroundDevice.prepare(id), rate = nominalRate(id)
+        guard rate > 0 else { throw AudioError(text: "Unknown surround sample rate") }
+        let timeline = Timeline(rate: rate, surround: SurroundMix(labels: labels, rate: rate))
+        self.timeline = timeline
+        try check(AudioDeviceCreateIOProcIDWithBlock(&captureProc, id, nil) { _, input, time, _, _ in
+            let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            if let b = list.first { timeline.write(b, host: HostClock.seconds(time.pointee)) }
+        }, "Surround stream")
+        loopID = id
+        try check(AudioDeviceStart(id, captureProc), "Starting surround capture")
     }
 
     private func capture(_ tap: CATapDescription) throws {
@@ -183,6 +201,11 @@ final class Engine {
     func stop() {
         stopMic()
         for uid in Array(outputs.keys) { remove(uid) }
+        if loopID != unknownObject, let captureProc {
+            AudioDeviceStop(loopID, captureProc)
+            AudioDeviceDestroyIOProcID(loopID, captureProc)
+        }
+        loopID = unknownObject
         if captureID != unknownObject {
             if let captureProc {
                 AudioDeviceStop(captureID, captureProc)

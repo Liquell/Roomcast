@@ -90,8 +90,16 @@ enum Analyzer {
         }
     }
 
-    /// Lag of each speaker in seconds. starts[k][c] is the expected moment in seconds from the start of the recording.
-    static func lags(_ x: [Float], rate: Double, starts: [[Double]], names: [String]) throws -> [Double] {
+    static func mean(_ v: [Double]) -> Double { v.reduce(0, +) / Double(v.count) }
+
+    /// Bluetooth speakers shift by up to 20 ms in the first seconds of playback; later they only wander by a few ms.
+    static func settling(_ found: [Double]) -> Bool {
+        let half = found.count / 2
+        return half > 0 && abs(mean(Array(found.suffix(half))) - mean(Array(found.prefix(half)))) > 0.004
+    }
+
+    /// Lags of each speaker in seconds, one per signal. starts[k][c] is the expected moment in seconds from the start of the recording.
+    static func lags(_ x: [Float], rate: Double, starts: [[Double]], names: [String]) throws -> [[Double]] {
         guard let top = x.map({ abs($0) }).max(), top > 0.00001 else {
             throw AudioError(text: "The microphone hears nothing. Check System Settings > Privacy & Security > Microphone")
         }
@@ -120,9 +128,10 @@ enum Analyzer {
             }
             guard found.count >= 3 else { throw AudioError(text: "The microphone can barely hear “\(name)”. Turn it up or move the Mac closer") }
             let median = found.sorted()[found.count / 2]
-            let spread = found.map { abs($0 - median) }.sorted()[found.count / 2]
-            guard spread < 0.003 else { throw AudioError(text: "The measurement of “\(name)” is unstable. Try again in a quiet room") }
-            return median
+            // Slow Bluetooth drift is normal and gets averaged; a stray noise is not.
+            found.removeAll { abs($0 - median) > 0.02 }
+            guard found.count >= 3 else { throw AudioError(text: "The measurement of “\(name)” is unstable. Try again in a quiet room") }
+            return found
         }
     }
 }
@@ -135,10 +144,14 @@ final class Recorder {
     private(set) var startHost = 0.0
     private var procID: AudioDeviceIOProcID?
     private let device: AudioObjectID
+    private let loop: Bool
+    private var latest = (count: 0, host: 0.0)
     let rate: Double
 
-    init(device: AudioObjectID, seconds: Double) {
+    /// loop: keep only the latest seconds, for listening without an end.
+    init(device: AudioObjectID, seconds: Double, loop: Bool = false) {
         self.device = device
+        self.loop = loop
         let r = nominalRate(device)
         rate = r > 0 ? r : 48000
         capacity = Int(seconds * rate)
@@ -153,6 +166,13 @@ final class Recorder {
             guard let buffer = list.first, let src = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
             if self.count == 0 { self.startHost = HostClock.seconds(time.pointee) }
             let ch = max(1, Int(buffer.mNumberChannels))
+            if self.loop {
+                let n = Int(buffer.mDataByteSize) / 4 / ch
+                for i in 0..<n { self.data[(self.count + i) % self.capacity] = src[i * ch] }
+                self.latest = (self.count, HostClock.seconds(time.pointee))
+                self.count += n
+                return
+            }
             let frames = min(Int(buffer.mDataByteSize) / 4 / ch, self.capacity - self.count)
             for i in 0..<max(0, frames) { self.data[self.count + i] = src[i * ch] }
             self.count += max(0, frames)
@@ -167,6 +187,16 @@ final class Recorder {
         self.procID = nil
     }
 
+    /// The last seconds of a looped recording and the moment they begin.
+    func last(_ seconds: Double) -> ([Float], Double)? {
+        // The recording thread may be changing the pair right now: take it only when two reads agree.
+        var a = latest, b = latest
+        for _ in 0..<100 where a != b || a.count == 0 { usleep(200); a = latest; usleep(200); b = latest }
+        let n = Int(seconds * rate)
+        guard a == b, a.count >= n, HostClock.now - a.host < 1 else { return nil }
+        return ((a.count - n..<a.count).map { data[$0 % capacity] }, a.host - Double(n) / rate)
+    }
+
     var samples: [Float] { Array(UnsafeBufferPointer(start: data, count: count)) }
 }
 
@@ -179,12 +209,13 @@ func builtInMicrophone() -> AudioObjectID? {
 }
 
 /// Plays a test signal while recording. Returns the recording and the moment the signal began, in seconds from its start.
-private func record(_ timeline: Timeline, _ kind: TestSignal, slots: Int, seconds: Double) throws -> (Recorder, Double) {
-    guard let mic = builtInMicrophone() else { throw AudioError(text: "Mac microphone not found. Open the laptop lid") }
-    let recorder = Recorder(device: mic, seconds: seconds + 6)
+func record(_ timeline: Timeline, _ kind: TestSignal, slots: Int, seconds: Double, microphone: AudioObjectID? = nil) throws -> (Recorder, Double) {
+    guard let mic = microphone ?? builtInMicrophone() else { throw AudioError(text: "Mac microphone not found. Open the laptop lid") }
+    let recorder = Recorder(device: mic, seconds: seconds + 14)
     try recorder.start()
     defer { recorder.stop(); timeline.setTest(.none) }
-    for _ in 0..<60 where recorder.count == 0 { usleep(50_000) }
+    // An iPhone needs a few seconds to start sending audio.
+    for _ in 0..<(microphone == nil ? 60 : 200) where recorder.count == 0 { usleep(50_000) }
     guard recorder.count > 0 else { throw AudioError(text: "The microphone did not start") }
     timeline.setTest(kind, slots: slots)
     let beginHost = timeline.host(of: timeline.testStart)
@@ -193,16 +224,20 @@ private func record(_ timeline: Timeline, _ kind: TestSignal, slots: Int, second
 }
 
 /// Blocks the thread; do not call on the main one. Speakers must already have testSlot 0, 1, 2…
-func measureLags(_ timeline: Timeline, names: [String]) throws -> [Double] {
-    let (recorder, begin) = try record(timeline, .chirp, slots: names.count, seconds: Chirp.total(names.count))
+func measureLags(_ timeline: Timeline, names: [String], microphone: AudioObjectID? = nil) throws -> [[Double]] {
+    let (recorder, begin) = try record(timeline, .chirp, slots: names.count, seconds: Chirp.total(names.count), microphone: microphone)
     let starts = names.indices.map { k in (0..<Chirp.cycles).map { c in begin + Double(c * names.count + k) * Chirp.slot } }
-    return try Analyzer.lags(recorder.samples, rate: recorder.rate, starts: starts, names: names)
+    let lags = try Analyzer.lags(recorder.samples, rate: recorder.rate, starts: starts, names: names)
+    if CommandLine.arguments.contains("--log") {
+        for (name, found) in zip(names, lags) { print("lags of \(name), ms:", found.map { String(format: "%.1f", $0 * 1000) }.joined(separator: " ")) }
+    }
+    return lags
 }
 
 /// The same for loudness. The last slot of each cycle stays silent to measure the background noise.
-func measureLevels(_ timeline: Timeline, names: [String], lag: Double) throws -> [Double] {
+func measureLevels(_ timeline: Timeline, names: [String], lag: Double, microphone: AudioObjectID? = nil) throws -> [Double] {
     let slots = names.count + 1
-    let (recorder, begin) = try record(timeline, .noise, slots: slots, seconds: Noise.total(slots))
+    let (recorder, begin) = try record(timeline, .noise, slots: slots, seconds: Noise.total(slots), microphone: microphone)
     let starts = (0..<slots).map { k in (0..<Noise.cycles).map { c in begin + Double(c * slots + k) * Noise.slot } }
     return try Analyzer.levels(recorder.samples, rate: recorder.rate, starts: Array(starts.dropLast()), quiet: starts[slots - 1], lag: lag, names: names)
 }

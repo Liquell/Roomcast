@@ -1,6 +1,15 @@
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+
+    /// Quits properly on a polite kill, so the default output is restored.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        terminate.setEventHandler { NSApp.terminate(nil) }
+        terminate.resume()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 

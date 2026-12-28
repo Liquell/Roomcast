@@ -83,6 +83,8 @@ struct OutputDevice: Identifiable, Hashable {
     let rate: Double
     /// Latency reported by the device itself, in seconds.
     let latency: Double
+    /// Shared by identical speakers; nil if the device does not report it.
+    var model: String? = nil
 }
 
 func outputDevices() -> [OutputDevice] {
@@ -91,7 +93,7 @@ func outputDevices() -> [OutputDevice] {
         let streams = readIDs(id, address(kAudioDevicePropertyStreams, out))
         let transport = readValue(id, address(kAudioDevicePropertyTransportType), UInt32(0)) ?? 0
         guard let stream = streams.first, transport != kAudioDeviceTransportTypeAggregate,
-              let uid = readString(id, kAudioDevicePropertyDeviceUID) else { return nil }
+              let uid = readString(id, kAudioDevicePropertyDeviceUID), !SurroundDevice.isVirtual(uid) else { return nil }
         let rate = nominalRate(id)
         let frames = (readValue(id, address(kAudioDevicePropertyLatency, out), UInt32(0)) ?? 0)
             + (readValue(stream, address(kAudioStreamPropertyLatency), UInt32(0)) ?? 0)
@@ -100,12 +102,13 @@ func outputDevices() -> [OutputDevice] {
         // A speaker in the headphone jack also reports the built-in transport, but it stands elsewhere in the room.
         let source = readValue(id, address(kAudioDevicePropertyDataSource, out), UInt32(0)) ?? 0
         let isJack = uid == "BuiltInHeadphoneOutputDevice" || source == 0x6864_706E /* hdpn */ || source == 0x6573_706B /* espk */
+        let model = readString(id, kAudioDevicePropertyModelUID)
         return OutputDevice(
             id: id, uid: uid, name: name,
             kind: isBluetooth ? .bluetooth : transport == kAudioDeviceTransportTypeBuiltIn ? (isJack ? .wired : .builtIn) : .other,
             // "23 57" is the Go + Play Bluetooth code, so this works even if the speaker was renamed.
-            isHarman: readString(id, kAudioDevicePropertyModelUID) == "23 57" || name.uppercased().hasPrefix("HK "),
-            rate: rate, latency: rate > 0 ? Double(frames) / rate : 0)
+            isHarman: model == "23 57" || name.uppercased().hasPrefix("HK "),
+            rate: rate, latency: rate > 0 ? Double(frames) / rate : 0, model: model?.isEmpty == false ? model : nil)
     }
 }
 
@@ -125,7 +128,7 @@ func inputDevices() -> [InputDevice] {
         let transport = readValue(id, address(kAudioDevicePropertyTransportType), UInt32(0)) ?? 0
         guard let stream = readIDs(id, address(kAudioDevicePropertyStreams, scope)).first,
               ![kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transport),
-              let uid = readString(id, kAudioDevicePropertyDeviceUID) else { return nil }
+              let uid = readString(id, kAudioDevicePropertyDeviceUID), !SurroundDevice.isVirtual(uid) else { return nil }
         let name = readString(id, kAudioObjectPropertyName) ?? uid
         let rate = nominalRate(id)
         let frames = (readValue(id, address(kAudioDevicePropertyLatency, scope), UInt32(0)) ?? 0)
